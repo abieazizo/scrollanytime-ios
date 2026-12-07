@@ -1,0 +1,1 @@
+import{L as e}from"./index-CIFrQ3W8.js";var t=new WeakSet;function n(n){return r=>{!r||t.has(r)||(t.add(r),e(n,r))}}export{n as t};
