@@ -1,0 +1,195 @@
+# THE SAFE-AREA WALK'S PROXY (ship/demo/walk-safearea.sh; mitmproxy addon). Everything the test adds to the real shell
+# is added HERE, on the runner, between the Simulator and the site — the shell and the site are untouched:
+#   1 the build under test: the document and the build's own files are answered from NUSAFE_DIST (app/dist of the
+#     commit being tested), everything else — the API, the video, the posters — is production's, as
+#     scripts/_localbuild.mjs does it for the laptop's tests. With no NUSAFE_DIST the live build itself is walked.
+#   2 the switch, for the walk's own throwaway guest only: GET /me is answered with user.new_ui = "on" (and, so that
+#     Profile draws an account's rows, as an account by name). Nobody's row is changed; the owner's switch is the
+#     server's and stays the only real one.
+#   3 the walk: ship/demo/nu-safearea.js is put into the document (a same-origin script, /__nusafe/walk.js), and its
+#     reports are taken here — each stop is a screenshot of the Simulator (simctl) and a line of findings.
+#   4 no service worker (a 404 for /sw*.js): it would serve its own copy of the app and hide the build under test.
+#   5 the onboarding's two reads BEFORE their server is deployed: when the branch carries ship/demo/nu-first/
+#     (topics.json, rabbis.json — written by scripts/newui/simwalk.mjs --rig from this checkout's own logic over public
+#     rows), GET /nu/first/topics and /nu/first/rabbis are answered from it. With no such folder they are production's.
+import datetime
+import json
+import mimetypes
+import os
+import re
+import subprocess
+
+from mitmproxy import http
+
+HOST = "scrollanytime.com"
+DIST = os.environ.get("NUSAFE_DIST", "")
+OUT = os.environ["NUSAFE_OUT"]
+WALK = open(os.environ["NUSAFE_WALK"], encoding="utf-8").read()
+STATE = os.path.join(OUT, "safe-current.json")
+TAG = '<script src="/__nusafe/walk.js"></script>'
+TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json; charset=utf-8"}
+COUNT = {"dist": 0, "me": 0, "stops": 0, "first": 0}
+FIRST = os.path.join(os.path.dirname(os.environ["NUSAFE_WALK"]), "nu-first")
+DONE_OB = {"v": False}
+# the two islands the main pass asks for the way the owner's Ops rows do ("Play milestone", "Play reminder"): each is in
+# the walk's guest's GET /me/nu until the app says it showed it (PATCH /me/nu {replayed}), which is answered here
+REPLAYED = set()
+
+
+LAST = {"key": None}
+
+
+def cur():
+    try:
+        c = json.load(open(STATE, encoding="utf-8"))
+    except Exception:
+        return {}
+    # another phone: what the last one was shown is not this one's
+    if c.get("key") != LAST["key"]:
+        LAST["key"] = c.get("key")
+        REPLAYED.clear()
+        DONE_OB["v"] = False
+    return c
+
+
+def inject(html):
+    return html.replace("<head>", "<head>" + TAG, 1) if "<head>" in html else TAG + html
+
+
+def ok(body=b"", status=204, ctype="text/plain"):
+    return http.Response.make(status, body, {"Content-Type": ctype, "Cache-Control": "no-store"})
+
+
+def request(flow: http.HTTPFlow):
+    rq = flow.request
+    if rq.pretty_host != HOST:
+        return
+    path = rq.path.split("?")[0]
+    if path == "/__nusafe/walk.js":
+        flow.response = ok(WALK.encode("utf-8"), 200, "text/javascript; charset=utf-8")
+        return
+    if path in ("/__nusafe/stop", "/__nusafe/done") and rq.method == "POST":
+        c = cur()
+        key = c.get("key", "device")
+        try:
+            rec = json.loads(rq.get_text() or "{}")
+        except Exception:
+            rec = {}
+        if path.endswith("/stop"):
+            COUNT["stops"] += 1
+            name = re.sub(r"[^a-z0-9-]", "", str(rec.get("name", "stop")).lower())
+            shot = os.path.join(OUT, f"safe-{key}-{COUNT['stops']:02d}-{name}.jpg")
+            try:
+                # --mask=black: the picture as the glass shows it (the rounded corners and the notch blacked out)
+                r = subprocess.run(["xcrun", "simctl", "io", c.get("udid", "booted"), "screenshot", "--type=jpeg", "--mask=black", shot], timeout=40, capture_output=True)
+                if r.returncode != 0 or not os.path.isfile(shot):
+                    subprocess.run(["xcrun", "simctl", "io", c.get("udid", "booted"), "screenshot", "--type=jpeg", shot], timeout=40, capture_output=True)
+            except Exception as e:  # the findings are kept whatever the camera did
+                rec["shot_error"] = str(e)[:120]
+            rec["shot"] = os.path.basename(shot)
+            with open(os.path.join(OUT, f"safe-{key}.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        else:
+            with open(os.path.join(OUT, f"safe-{key}-done-{c.get('pass', 'main')}.json"), "w", encoding="utf-8") as f:
+                json.dump(rec, f)
+        flow.response = ok()
+        return
+    if rq.method == "GET" and path in ("/nu/first/topics", "/nu/first/rabbis") and os.path.isfile(os.path.join(FIRST, "topics.json")):
+        try:
+            if path.endswith("/topics"):
+                body = open(os.path.join(FIRST, "topics.json"), "rb").read()
+            else:
+                by = json.load(open(os.path.join(FIRST, "rabbis.json"), encoding="utf-8"))
+                asked = ",".join(sorted(t for t in (rq.query.get("topics", "") or "").split(",") if t))
+                body = json.dumps(by.get(asked) or (by.get("*") if asked else by.get("")) or by.get("")).encode("utf-8")
+            COUNT["first"] += 1
+            flow.response = ok(body, 200, "application/json; charset=utf-8")
+            return
+        except Exception:
+            pass
+    if path == "/me/nu" and rq.method == "PATCH" and cur().get("pass") == "main":
+        try:
+            said = json.loads(rq.get_text() or "{}").get("replayed")
+        except Exception:
+            said = None
+        if said in ("milestone", "reminder"):
+            REPLAYED.add(said)
+            flow.response = ok(b"{}", 200, "application/json; charset=utf-8")
+            return
+    if re.match(r"^/sw(\.[^/]+)?\.js$", path):
+        flow.response = ok(b"", 404)
+        return
+    if DIST and rq.method == "GET":
+        doc = rq.headers.get("sec-fetch-dest", "") == "document" or path in ("/", "/index.html") or (rq.headers.get("sec-fetch-mode", "") == "navigate")
+        build = doc or re.match(r"^/(assets|icons|fonts)/", path) or re.search(r"\.(webmanifest|png|svg|ico|woff2)$", path)
+        if build:
+            file = os.path.join(DIST, "index.html" if doc else path.lstrip("/"))
+            if os.path.isfile(file):
+                body = open(file, "rb").read()
+                ext = os.path.splitext(file)[1]
+                if doc:
+                    body = inject(body.decode("utf-8")).encode("utf-8")
+                COUNT["dist"] += 1
+                flow.response = http.Response.make(200, body, {"Content-Type": TYPES.get(ext) or mimetypes.guess_type(file)[0] or "application/octet-stream", "Cache-Control": "no-store"})
+
+
+def response(flow: http.HTTPFlow):
+    rq, rs = flow.request, flow.response
+    if rq.pretty_host != HOST or rs is None:
+        return
+    path = rq.path.split("?")[0]
+    ctype = rs.headers.get("content-type", "")
+    if "text/html" in ctype and rq.method == "GET" and rs.status_code == 200 and not path.startswith("/__nusafe"):
+        try:
+            rs.text = inject(rs.get_text())
+        except Exception:
+            pass
+        return
+    if "json" not in ctype:
+        return
+    c = cur()
+    try:
+        if path == "/me" and rq.method == "GET" and rs.status_code == 200:
+            j = json.loads(rs.get_text())
+            if isinstance(j, dict) and isinstance(j.get("user"), dict):
+                j["user"]["new_ui"] = "on"
+                if c.get("account"):
+                    j["user"].update({"kind": "account", "email": "abie@example.com", "display_name": "Abie"})
+                rs.text = json.dumps(j)
+                COUNT["me"] += 1
+        elif path == "/me/nu" and rq.method == "GET" and rs.status_code == 200 and c.get("pass") == "main":
+            # THE WEEK'S BANNER before its server fields are deployed: the walk's guest is given a last week of 38
+            # minutes (fields the deployed server already sends are left as they are)
+            j = json.loads(rs.get_text())
+            if isinstance(j, dict) and "last_week_minutes" not in j:
+                today = datetime.datetime.utcnow().date()
+                sunday = today - datetime.timedelta(days=(today.weekday() + 1) % 7)
+                j.update({"week_start": sunday.isoformat(), "last_week_minutes": 38, "best_week_before": {"this": 38, "last": 30}, "week_banner": None})
+            if isinstance(j, dict):
+                # THE ISLANDS: the milestone and the reminder asked for until each was shown (the week's follows them)
+                ask = {k: True for k in ("milestone", "reminder") if k not in REPLAYED}
+                if ask:
+                    j["replay"] = ask
+                # the onboarding is its own pass (walked before this one): never here, whatever the server holds
+                j["onboarding_due"] = False
+                rs.text = json.dumps(j)
+        elif path == "/me/nu" and rq.method == "GET" and rs.status_code == 200 and c.get("pass") == "prime":
+            j = json.loads(rs.get_text())
+            if isinstance(j, dict):
+                j["onboarding_due"] = False
+                rs.text = json.dumps(j)
+        elif path == "/me/nu" and c.get("pass") == "onboarding":
+            if rq.method == "PATCH":
+                if rs.status_code == 200 and "onboarded" in (rq.get_text() or ""):
+                    DONE_OB["v"] = True
+            elif rq.method == "GET" and rs.status_code == 200 and not DONE_OB["v"]:
+                j = json.loads(rs.get_text())
+                j["onboarding_due"] = True
+                rs.text = json.dumps(j)
+    except Exception:
+        pass
+
+
+def done():
+    with open(os.path.join(OUT, "safe-proxy-counts.json"), "w", encoding="utf-8") as f:
+        json.dump(COUNT, f)
