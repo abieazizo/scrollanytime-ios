@@ -1,0 +1,132 @@
+# THE SAFE-AREA WALK'S PROXY (ship/demo/walk-safearea.sh; mitmproxy addon). Everything the test adds to the real shell
+# is added HERE, on the runner, between the Simulator and the site — the shell and the site are untouched:
+#   1 the build under test: the document and the build's own files are answered from NUSAFE_DIST (app/dist of the
+#     commit being tested), everything else — the API, the video, the posters — is production's, as
+#     scripts/_localbuild.mjs does it for the laptop's tests. With no NUSAFE_DIST the live build itself is walked.
+#   2 the switch, for the walk's own throwaway guest only: GET /me is answered with user.new_ui = "on" (and, so that
+#     Profile draws an account's rows, as an account by name). Nobody's row is changed; the owner's switch is the
+#     server's and stays the only real one.
+#   3 the walk: ship/demo/nu-safearea.js is put into the document (a same-origin script, /__nusafe/walk.js), and its
+#     reports are taken here — each stop is a screenshot of the Simulator (simctl) and a line of findings.
+#   4 no service worker (a 404 for /sw*.js): it would serve its own copy of the app and hide the build under test.
+import json
+import mimetypes
+import os
+import re
+import subprocess
+
+from mitmproxy import http
+
+HOST = "scrollanytime.com"
+DIST = os.environ.get("NUSAFE_DIST", "")
+OUT = os.environ["NUSAFE_OUT"]
+WALK = open(os.environ["NUSAFE_WALK"], encoding="utf-8").read()
+STATE = os.path.join(OUT, "safe-current.json")
+TAG = '<script src="/__nusafe/walk.js"></script>'
+TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json; charset=utf-8"}
+COUNT = {"dist": 0, "me": 0, "stops": 0}
+DONE_OB = {"v": False}
+
+
+def cur():
+    try:
+        return json.load(open(STATE, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def inject(html):
+    return html.replace("<head>", "<head>" + TAG, 1) if "<head>" in html else TAG + html
+
+
+def ok(body=b"", status=204, ctype="text/plain"):
+    return http.Response.make(status, body, {"Content-Type": ctype, "Cache-Control": "no-store"})
+
+
+def request(flow: http.HTTPFlow):
+    rq = flow.request
+    if rq.pretty_host != HOST:
+        return
+    path = rq.path.split("?")[0]
+    if path == "/__nusafe/walk.js":
+        flow.response = ok(WALK.encode("utf-8"), 200, "text/javascript; charset=utf-8")
+        return
+    if path in ("/__nusafe/stop", "/__nusafe/done") and rq.method == "POST":
+        c = cur()
+        key = c.get("key", "device")
+        try:
+            rec = json.loads(rq.get_text() or "{}")
+        except Exception:
+            rec = {}
+        if path.endswith("/stop"):
+            COUNT["stops"] += 1
+            name = re.sub(r"[^a-z0-9-]", "", str(rec.get("name", "stop")).lower())
+            shot = os.path.join(OUT, f"safe-{key}-{COUNT['stops']:02d}-{name}.jpg")
+            try:
+                subprocess.run(["xcrun", "simctl", "io", c.get("udid", "booted"), "screenshot", "--type=jpeg", shot], timeout=40, capture_output=True)
+            except Exception as e:  # the findings are kept whatever the camera did
+                rec["shot_error"] = str(e)[:120]
+            rec["shot"] = os.path.basename(shot)
+            with open(os.path.join(OUT, f"safe-{key}.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        else:
+            with open(os.path.join(OUT, f"safe-{key}-done-{c.get('pass', 'main')}.json"), "w", encoding="utf-8") as f:
+                json.dump(rec, f)
+        flow.response = ok()
+        return
+    if re.match(r"^/sw(\.[^/]+)?\.js$", path):
+        flow.response = ok(b"", 404)
+        return
+    if DIST and rq.method == "GET":
+        doc = rq.headers.get("sec-fetch-dest", "") == "document" or path in ("/", "/index.html") or (rq.headers.get("sec-fetch-mode", "") == "navigate")
+        build = doc or re.match(r"^/(assets|icons|fonts)/", path) or re.search(r"\.(webmanifest|png|svg|ico|woff2)$", path)
+        if build:
+            file = os.path.join(DIST, "index.html" if doc else path.lstrip("/"))
+            if os.path.isfile(file):
+                body = open(file, "rb").read()
+                ext = os.path.splitext(file)[1]
+                if doc:
+                    body = inject(body.decode("utf-8")).encode("utf-8")
+                COUNT["dist"] += 1
+                flow.response = http.Response.make(200, body, {"Content-Type": TYPES.get(ext) or mimetypes.guess_type(file)[0] or "application/octet-stream", "Cache-Control": "no-store"})
+
+
+def response(flow: http.HTTPFlow):
+    rq, rs = flow.request, flow.response
+    if rq.pretty_host != HOST or rs is None:
+        return
+    path = rq.path.split("?")[0]
+    ctype = rs.headers.get("content-type", "")
+    if "text/html" in ctype and rq.method == "GET" and rs.status_code == 200 and not path.startswith("/__nusafe"):
+        try:
+            rs.text = inject(rs.get_text())
+        except Exception:
+            pass
+        return
+    if "json" not in ctype:
+        return
+    c = cur()
+    try:
+        if path == "/me" and rq.method == "GET" and rs.status_code == 200:
+            j = json.loads(rs.get_text())
+            if isinstance(j, dict) and isinstance(j.get("user"), dict):
+                j["user"]["new_ui"] = "on"
+                if c.get("account"):
+                    j["user"].update({"kind": "account", "email": "abie@example.com", "display_name": "Abie"})
+                rs.text = json.dumps(j)
+                COUNT["me"] += 1
+        elif path == "/me/nu" and c.get("pass") == "onboarding":
+            if rq.method == "PATCH":
+                if rs.status_code == 200 and "onboarded" in (rq.get_text() or ""):
+                    DONE_OB["v"] = True
+            elif rq.method == "GET" and rs.status_code == 200 and not DONE_OB["v"]:
+                j = json.loads(rs.get_text())
+                j["onboarding_due"] = True
+                rs.text = json.dumps(j)
+    except Exception:
+        pass
+
+
+def done():
+    with open(os.path.join(OUT, "safe-proxy-counts.json"), "w", encoding="utf-8") as f:
+        json.dump(COUNT, f)
