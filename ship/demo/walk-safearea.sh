@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# THE SAFE AREAS OF THE NEW INTERFACE, IN THE REAL iOS SHELL (the owner, 2026-12-07: "browser tests are not enough for
+# safe areas. Test in the real iOS wrapper on simulators for iPhone SE (no notch), iPhone 13 or 14 (notch) and iPhone
+# 15 or 16 Pro (Dynamic Island), portrait, and take a screenshot of every new screen on each").
+# Run by drive.sh when the marker ship/demo/walk-safearea exists (pushed ONLY to a mirror branch, never main;
+# scripts/newui/simwalk.mjs pushes it, dispatches the run and reads the result).
+#
+# THE SHELL is the one built from this tree, launched with its test arguments alone (no test target is compiled):
+#   -saUITest -saUITestToken/-saUITestUser   the walk's own throwaway guest, the suites' storage flags (no tips)
+#   -saGate -saGateProxy 127.0.0.1:8080      every request of the web view through the runner's proxy
+#   -saStartURL https://scrollanytime.com/?app=ios&nusafe=1
+# THE PROXY (ship/demo/nu-safearea-proxy.py) serves the build under test (ship/demo/nu-dist, when the branch carries
+# one; else the live build), answers the guest's /me with the switch on, puts ship/demo/nu-safearea.js into the page
+# and takes a Simulator screenshot at every stop of its walk. env(safe-area-inset-*) is the DEVICE'S OWN here.
+#
+# Per device: every screen at rest, in the middle and at the end; no readable or pressable element may show inside
+# the top or the bottom inset; the tab bar clears the home indicator by 8 px at least. Evidence (all under crash/,
+# which the workflow uploads): safe-<device>-NN-<stop>.jpg, safe-<device>.jsonl, safearea-summary.txt, safearea-log.txt.
+set -uo pipefail
+
+UDID="${UDID:?boot a simulator first}"
+OUT="${OUT:-ship/build/demo}"
+BUNDLE=com.scrollanytime.app
+S="$OUT/crash"
+mkdir -p "$S" "$OUT/shots"
+S="$(cd "$S" && pwd)"
+LOG="$S/safearea-log.txt"
+exec > >(tee -a "$LOG") 2>&1
+T0=$(date +%s)
+BUDGET_S="${SAFEAREA_BUDGET_S:-1500}"
+# what is left of the job's 45 minutes, less five for the steps after this one (the gate walk's rule: the job's age is
+# its checkout's)
+GIT_AGE="$(python3 -c '
+import os, time
+a = int(time.time() - os.stat(".git").st_birthtime)
+print(a if 0 < a < 2700 else "")' 2>/dev/null)"
+if [ -z "${SAFEAREA_BUDGET_S:-}" ] && [ -n "$GIT_AGE" ]; then BUDGET_S=$(( 2700 - GIT_AGE - 300 )); fi
+WANT="$(sed -n 's/^devices:[[:space:]]*//p' ship/demo/walk-safearea | head -1)"; WANT="${WANT:-se notch island}"
+echo "── THE SAFE AREAS, IN THE REAL SHELL ── $(date -u +%FT%TZ)  devices: $WANT"
+echo "  tree: $(git rev-parse --short=12 HEAD 2>/dev/null)   live site: $(curl -s -m 10 https://scrollanytime.com/version | cut -c1-70)"
+echo "  the job is ${GIT_AGE:-of unread age} s old: the walk has $BUDGET_S s"
+echo "  runner: $(sw_vers -productVersion) $(uname -m), Xcode $(xcodebuild -version | head -1)"
+pkill -f idb_companion >/dev/null 2>&1 || true
+
+APP="$(find ship/build/sim/Build/Products -maxdepth 2 -name '*.app' | head -1)"
+[ -n "$APP" ] || { echo "::error::no .app built"; exit 1; }
+
+# ── the proxy ────────────────────────────────────────────────────────────
+python3 -m pip install --quiet --break-system-packages mitmproxy >/dev/null 2>&1 || python3 -m pip install --quiet mitmproxy >/dev/null 2>&1
+DIST=""; [ -f ship/demo/nu-dist/index.html ] && DIST="$(cd ship/demo/nu-dist && pwd)"
+UNDER="the live build"
+if [ -n "$DIST" ]; then UNDER="the one this branch carries, ship/demo/nu-dist, $(cat ship/demo/nu-dist/BUILD 2>/dev/null)"; fi
+echo "  build under test: $UNDER"
+NUSAFE_DIST="$DIST" NUSAFE_OUT="$S" NUSAFE_WALK="$(pwd)/ship/demo/nu-safearea.js" mitmdump -q --listen-host 127.0.0.1 --listen-port 8080 -s ship/demo/nu-safearea-proxy.py \
+  --set stream_large_bodies=256k --set block_global=false > "$S/safearea-mitm.log" 2>&1 &
+MITM=$!
+trap 'kill $MITM >/dev/null 2>&1 || true' EXIT
+for i in $(seq 60); do [ -f ~/.mitmproxy/mitmproxy-ca-cert.pem ] && nc -z 127.0.0.1 8080 2>/dev/null && break; sleep 0.5; done
+PX=(-x http://127.0.0.1:8080 --cacert ~/.mitmproxy/mitmproxy-ca-cert.pem)
+echo "  proxy: $(curl -s -m 20 "${PX[@]}" https://scrollanytime.com/version | cut -c1-60)"
+
+RT="$(xcrun simctl list devices -j | python3 -c "
+import json,sys
+d=json.load(sys.stdin)['devices']
+print(next((k for k,v in d.items() for x in v if x['udid']=='$UDID'), ''))")"
+echo "  runtime: $RT"
+
+device_for() { # key, then device type names in order of preference: a new simulator of the first type the runner has
+  local key="$1"; shift
+  local t u
+  for t in "$@"; do
+    u="$(xcrun simctl create "nusafe-$key" "$t" "$RT" 2>/dev/null)" && [ -n "$u" ] && { echo "$u|$t"; return 0; }
+  done
+  return 1
+}
+
+left() { echo $(( BUDGET_S - ($(date +%s) - T0) )); }
+
+walk_device() { # key, udid, type name
+  local key="$1" u="$2" tname="$3"
+  echo "── $key: $tname ($u) ── $(left) s left"
+  xcrun simctl boot "$u" >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$u" -b >/dev/null 2>&1 || true
+  echo "  $key: booted, $(left) s left"
+  xcrun simctl keychain "$u" add-root-cert ~/.mitmproxy/mitmproxy-ca-cert.pem >/dev/null 2>&1 || echo "  ::warning::the proxy's CA could not be added"
+  xcrun simctl uninstall "$u" "$BUNDLE" >/dev/null 2>&1 || true
+  xcrun simctl install "$u" "$APP" || { echo "  FAIL $key: the app could not be installed"; return 1; }
+  echo "  $key: installed, $(left) s left"
+  # the walk's own guest (deleted below)
+  local g tok usr
+  g="$(curl -s -m 30 -X POST https://scrollanytime.com/auth/guest -H 'Content-Type: application/json' -H 'User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 SAUITest safearea' -d '{}')"
+  tok="$(printf '%s' "$g" | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])" 2>/dev/null)"
+  usr="$(printf '%s' "$g" | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin)['user']))" 2>/dev/null)"
+  [ -n "$tok" ] || { echo "  FAIL $key: no guest could be made ($(printf '%s' "$g" | cut -c1-120))"; return 1; }
+  local pass url wait
+  for pass in prime main onboarding; do
+    [ "$pass" = onboarding ] && [ "$(left)" -lt 150 ] && { echo "  $key: no time left for the onboarding pass"; break; }
+    printf '{"udid":"%s","key":"%s","pass":"%s","account":true}' "$u" "$key" "$pass" > "$S/safe-current.json"
+    url="https://scrollanytime.com/?app=ios&nusafe=1&recap=1&nuweek=1"; wait=350
+    [ "$pass" = prime ] && { url="https://scrollanytime.com/?app=ios&nuprime=1"; wait=170; }
+    [ "$pass" = onboarding ] && { url="https://scrollanytime.com/?app=ios&nusafe=1&nuob=1"; wait=110; }
+    xcrun simctl terminate "$u" "$BUNDLE" >/dev/null 2>&1 || true
+    xcrun simctl launch "$u" "$BUNDLE" -saUITest -saUITestToken "$tok" -saUITestUser "$usr" -saGate -saGateProxy 127.0.0.1:8080 -saStartURL "$url" >/dev/null 2>&1 || echo "  $key: simctl launch said no"
+    local t=0
+    while [ ! -f "$S/safe-$key-done-$pass.json" ] && [ "$t" -lt "$wait" ] && [ "$(left)" -gt 20 ]; do sleep 3; t=$((t + 3)); done
+    if [ -f "$S/safe-$key-done-$pass.json" ]; then echo "  $key $pass: walked in $t s — $(cut -c1-200 "$S/safe-$key-done-$pass.json")"
+    else echo "  $key $pass: the walk did not finish in $t s"; xcrun simctl io "$u" screenshot --type=jpeg "$S/safe-$key-unfinished-$pass.jpg" >/dev/null 2>&1 || true; fi
+  done
+  xcrun simctl terminate "$u" "$BUNDLE" >/dev/null 2>&1 || true
+  curl -s -m 20 -X DELETE https://scrollanytime.com/me -H "Authorization: Bearer $tok" -o /dev/null -w "  $key: the walk's guest deleted (%{http_code})\n"
+}
+
+for key in $WANT; do
+  [ "$(left)" -lt 200 ] && { echo "── $key: not walked, $(left) s left of the job ──"; continue; }
+  case "$key" in
+    se)     pick="$(device_for se 'iPhone SE (3rd generation)' 'iPhone SE (2nd generation)' 'iPhone 8')" ;;
+    notch)  pick="$(device_for notch 'iPhone 14' 'iPhone 13' 'iPhone 14 Plus' 'iPhone 13 mini' 'iPhone 12')" ;;
+    island) # the phone the workflow booted, when it has a Dynamic Island (it asks for an iPhone 16 Pro)
+            OWN="$(xcrun simctl list devices | grep "$UDID" | sed 's/ (.*//; s/^ *//' | head -1)"
+            case "$OWN" in *Pro*|"iPhone 15"*|"iPhone 16"*|"iPhone 17"*) pick="$UDID|$OWN" ;; *) pick="$(device_for island 'iPhone 16 Pro' 'iPhone 15 Pro' 'iPhone 17 Pro' 'iPhone 16' 'iPhone 15')" ;; esac ;;
+    *) echo "unknown device kind $key"; continue ;;
+  esac
+  [ -n "$pick" ] || { echo "── $key: the runner has no such phone ──"; continue; }
+  walk_device "$key" "${pick%%|*}" "${pick#*|}"
+  if [ "${pick%%|*}" != "$UDID" ]; then
+    xcrun simctl shutdown "${pick%%|*}" >/dev/null 2>&1 || true
+    xcrun simctl delete "${pick%%|*}" >/dev/null 2>&1 || true
+  fi
+done
+kill $MITM >/dev/null 2>&1 || true
+
+# ── the verdict ──────────────────────────────────────────────────────────
+python3 - "$S" $WANT <<'PY' | tee "$S/safearea-summary.txt"
+import json, os, sys
+S, kinds = sys.argv[1], sys.argv[2:]
+fail = 0
+print('THE SAFE AREAS OF THE NEW INTERFACE, IN THE REAL iOS SHELL')
+for k in kinds:
+    p = os.path.join(S, f'safe-{k}.jsonl')
+    if not os.path.isfile(p):
+        print(f'{k}: NOT WALKED (no record)'); fail += 1; continue
+    stops = [json.loads(l) for l in open(p, encoding='utf-8') if l.strip()]
+    done = os.path.isfile(os.path.join(S, f'safe-{k}-done-main.json'))
+    ins = stops[0]['insets'] if stops else {}
+    bad = [(s['name'], b) for s in stops for b in s.get('bad', [])]
+    nu = all(s['insets'].get('newInterface') for s in stops) if stops else False
+    print(f"{k}: {'PASS' if done and stops and not bad and nu else 'FAIL'} — {len(stops)} stops · env(safe-area-inset) top {ins.get('envTop')} bottom {ins.get('envBottom')} · the interface's own top {ins.get('st')} bottom {ins.get('sb')} · view {ins.get('vw')}x{ins.get('vh')} · screen {ins.get('screen')} · viewport \"{ins.get('viewport')}\"{'' if done else ' · THE WALK DID NOT FINISH'}{'' if nu else ' · THE NEW INTERFACE WAS NOT ON'}")
+    f = next((s.get('feed') for s in stops if s.get('feed')), None)
+    if f: print(f"   the Feed: buttons {' '.join(f['buttons'])}, {'/'.join(str(g) for g in f['gaps'])} apart, {f['buttonsRight']} from the edge, icons {f['icon']}; left edges row {f['rowLeft']} / line {f['progressLeft']} / bar {f['barLeft']}; lens off its tab {f.get('lensOff')}; bar {f.get('lineToBar')} under the line; topic \"{f.get('topic') or ''}\"; picture {f['picture']} of {f['screen']}")
+    bar = next((s.get('bar') for s in stops if s.get('bar')), None)
+    if bar: print(f"   the tab bar: {bar['aboveHomeIndicator']} px above the home indicator's area, {bar['aboveScreenBottom']} px above the screen's bottom")
+    wk = next((s.get('week') for s in stops if s.get('name') == 'feed-week-banner-left'), None)
+    if wk:
+        b = wk['box']; it = ins.get('st') or 0
+        okw = b[1] >= it and b[1] >= wk['tabsBottom'] - 0.5 and abs(b[0] - 16) < 0.6 and abs(wk['width'] - b[2] - 16) < 0.6 and abs(b[3] - b[1] - 64) < 1 and wk.get('leftAfterMs') and wk.get('clipPaused') is False
+        print(f"   the week's banner: {'ok' if okw else 'WRONG'} — \"{' '.join(wk['words'].split())}\" top {b[1]} (inset {it}, tabs end {wk['tabsBottom']}), sides {b[0]} / {round(wk['width'] - b[2], 1)}, {round(b[3] - b[1], 1)} tall; left by itself after {wk.get('leftAfterMs')} ms; the clip moved {wk.get('clipAdvanced')} s, paused {wk.get('clipPaused')}")
+        if not okw: fail += 1
+    else:
+        print("   the week's banner: NOT SEEN"); fail += 1
+    for name, b in bad[:20]: print(f"   UNDER THE {b['zone'].upper()} INSET at {name}: {b['what']} \"{b['words']}\" {b['box']}")
+    if not (done and stops and not bad and nu): fail += 1
+sys.exit(1 if fail else 0)
+PY
+code=${PIPESTATUS[0]}
+echo "── done in $(( $(date +%s) - T0 )) s, exit $code ──"
+exit "$code"
