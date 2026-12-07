@@ -1,0 +1,28 @@
+# Cache rules for the static assets (2026-09-22).
+#
+# Cloudflare's asset store serves everything `public, max-age=0, must-revalidate` by default, so a
+# browser holding every byte of the app still asked the edge about all eighteen files before the
+# shell could run — one such 304 measured 244 ms, which made it the largest single item on a warm
+# cold open. Setting the header from the Worker does not stick: the asset layer owns these headers
+# and replaces them after the Worker returns. This file is the supported way to say it.
+#
+# /assets/ carries a content hash in every filename, so the bytes behind one of those URLs can
+# never change — a new build is a new URL. A year, and never asked about again.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# Not content-hashed, and changed only by a deploy: a day, with a week of serving the old copy
+# while the new one is fetched in the background. A changed picture shows up on the next launch
+# instead of costing a round trip on every one.
+/fonts/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+/hero/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+/icons/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+/screenshots/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+# index.html, sw.js and the manifest are deliberately absent. They ARE the update path: the shell
+# names the current hashed assets and the worker's update cycle rides on sw.js, so caching them is
+# how an app gets stuck on a build that no longer exists.
